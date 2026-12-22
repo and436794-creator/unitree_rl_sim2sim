@@ -1,6 +1,7 @@
 env_name: Go1JoystickFlatTerrain
 robot_type: go1
 policy_onnx: models/go1_flat.onnx
+recovery_onnx: models/go1_getup.onnx
 xml_path: assets/go1_flat/scene_mjx_feetonly_flat_terrain.xml
 sim_dt: 0.004
 ctrl_dt: 0.02

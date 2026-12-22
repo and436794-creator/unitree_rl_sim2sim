@@ -52,6 +52,68 @@ from brax.training.agents.ppo import train as ppo
 from mujoco_playground import registry, wrapper
 from mujoco_playground.config import locomotion_params
 from mujoco_playground._src.locomotion.go1 import joystick as go1_joystick
+from mujoco_playground._src.locomotion.go1 import getup as go1_getup
+from mujoco_playground._src.locomotion.go1 import base as go1_base
+from mujoco_playground._src import mjx_env
+import mujoco
+
+
+class FastGo1GetupEnv(go1_getup.Getup):
+    """Lightweight sphere-proxy Go1Getup (8 trunk spheres + 4 grippy feet, condim=3).
+
+    4x faster than full-capsule self-collision XML on consumer 6GB GPUs while preserving
+    accurate rollover & self-righting contact dynamics for C++ Sim2Sim transfer.
+    """
+
+    def __init__(self, config):
+        mjx_env.MjxEnv.__init__(self, config)
+        go1_xml_path = os.path.join(PROJECT_ROOT, "assets", "go1_flat", "go1_mjx_feetonly.xml")
+        scn_xml_path = os.path.join(PROJECT_ROOT, "assets", "go1_flat", "scene_mjx_feetonly_flat_terrain.xml")
+        fast_go1_path = os.path.join(PROJECT_ROOT, "assets", "go1_flat", "go1_mjx_fast_getup.xml")
+        fast_scn_path = os.path.join(PROJECT_ROOT, "assets", "go1_flat", "scene_mjx_fast_getup.xml")
+
+        src_go1 = open(go1_xml_path, "r", encoding="utf-8").read()
+        src_go1 = src_go1.replace('iterations="15" ls_iterations="15"', 'iterations="1" ls_iterations="5"')
+        src_go1 = src_go1.replace(
+            '<geom group="3" type="capsule" conaffinity="1" condim="3" friction="0.75"/>',
+            '<geom group="3" type="capsule" contype="0" conaffinity="0"/>',
+        )
+        src_go1 = src_go1.replace(
+            'contype="0" conaffinity="1"/>',
+            'contype="0" conaffinity="1" condim="3" friction="0.75"/>',
+        )
+        trunk_spheres = (
+            '<geom class="visual" mesh="trunk"/>\n'
+            '      <geom type="sphere" pos=" 0.14  0.07  0.04" size="0.06" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos=" 0.14 -0.07  0.04" size="0.06" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos="-0.14  0.07  0.04" size="0.06" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos="-0.14 -0.07  0.04" size="0.06" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos=" 0.14  0.07 -0.03" size="0.05" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos=" 0.14 -0.07 -0.03" size="0.05" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos="-0.14  0.07 -0.03" size="0.05" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>\n'
+            '      <geom type="sphere" pos="-0.14 -0.07 -0.03" size="0.05" contype="0" conaffinity="1" condim="3" friction="0.75" group="3"/>'
+        )
+        src_go1 = src_go1.replace('<geom class="visual" mesh="trunk"/>', trunk_spheres, 1)
+        with open(fast_go1_path, "w", encoding="utf-8") as f:
+            f.write(src_go1)
+
+        src_scn = open(scn_xml_path, "r", encoding="utf-8").read().replace(
+            "go1_mjx_feetonly.xml", "go1_mjx_fast_getup.xml"
+        )
+        with open(fast_scn_path, "w", encoding="utf-8") as f:
+            f.write(src_scn)
+
+        self._model_assets = go1_base.get_assets()
+        for fn in ["go1_mjx_fast_getup.xml", "scene_mjx_fast_getup.xml", "sensor_feet.xml"]:
+            self._model_assets[fn] = open(os.path.join(PROJECT_ROOT, "assets", "go1_flat", fn), "rb").read()
+        self._mj_model = mujoco.MjModel.from_xml_string(src_scn, assets=self._model_assets)
+        self._mj_model.opt.timestep = self._config.sim_dt
+        self._mj_model.dof_damping[6:] = config.Kd
+        self._mj_model.actuator_gainprm[:, 0] = config.Kp
+        self._mj_model.actuator_biasprm[:, 1] = -config.Kp
+        self._mjx_model = mjx_env.put_model(self._mj_model, impl=self._config.impl)
+        self._xml_path = fast_scn_path
+        self._post_init()
 
 
 class PhaseTrotGo1Env(go1_joystick.Joystick):
@@ -332,6 +394,7 @@ def main():
                         choices=[
                             "Go1JoystickFlatTerrain",
                             "Go1JoystickRoughTerrain",
+                            "Go1Getup",
                             "G1JoystickFlatTerrain",
                             "G1JoystickRoughTerrain",
                             "H1JoystickGaitTracking",
@@ -363,7 +426,15 @@ def main():
     if hasattr(env_cfg, "command_config") and hasattr(env_cfg.command_config, "b"):
         # 提升横向速度采样比例，避免 PPO 出现左右横移对称性破缺
         env_cfg.command_config.b = [0.9, 0.5, 0.5]
-    if "go1" in args.env.lower() and args.trot_gait:
+    if args.env == "Go1Getup":
+        env_cfg.naconmax = 4 * 8192
+        env_cfg.njmax = 48
+        env_cfg.reward_config.scales.torso_height = 4.0
+        env_cfg.reward_config.scales.posture = 2.0
+        env = FastGo1GetupEnv(config=env_cfg)
+        eval_env = FastGo1GetupEnv(config=env_cfg)
+        print("[Getup] Using FastGo1GetupEnv (8 trunk spheres + 4 grippy feet, condim=3, torso_height=4.0)")
+    elif "go1" in args.env.lower() and "joystick" in args.env.lower() and args.trot_gait:
         # 温和的垂向起伏抑制 + 相位时钟驱动的标准对角小跑步态（直接继承避免被 DR wrapper 绕过）
         env_cfg.reward_config.scales.lin_vel_z = -1.0
         task = "rough_terrain" if "rough" in args.env.lower() else "flat_terrain"

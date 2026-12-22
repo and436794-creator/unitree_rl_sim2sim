@@ -8,6 +8,18 @@
 
 namespace unitree_sim2sim {
 
+enum class ControllerMode {
+    LOCOMOTION = 0,
+    RECOVERY = 1
+};
+
+enum class RecoveryStage {
+    ROLLOVER_RL = 0,
+    FOLD_KNEES  = 1,
+    ALIGN_LEGS  = 2,
+    STANDUP_PD  = 3
+};
+
 struct RobotTelemetry {
     Eigen::Vector3d cmd_vel = Eigen::Vector3d::Zero();
     Eigen::Vector3d base_lin_vel = Eigen::Vector3d::Zero(); // 机身局部坐标系线速度
@@ -17,6 +29,7 @@ struct RobotTelemetry {
     double infer_us = 0.0;
     double max_ctrl_torque = 0.0;
     bool fallen = false;
+    ControllerMode mode = ControllerMode::LOCOMOTION;
 };
 
 // 通用多形态腿足/人形 RL 实时部署控制器（50 Hz 策略推理 + 250/500 Hz 物理控制）
@@ -33,13 +46,25 @@ public:
     void applyModelOverrides(mjModel* m) const;
 
     int rootBodyId() const { return root_body_id_; }
+    ControllerMode mode() const { return mode_; }
+    bool hasRecoveryPolicy() const { return has_recovery_policy_; }
 
 private:
     void buildObservation(const mjModel* m, const mjData* d, const Eigen::Vector3d& cmd_vel, RobotTelemetry& telem);
+    void buildRecoveryObservation(const mjModel* m, const mjData* d, RobotTelemetry& telem);
     Eigen::Vector3d readSensorVec3(const mjModel* m, const mjData* d, int sensor_id) const;
 
     DeployConfig cfg_;
     OnnxPolicyRunner policy_;
+    OnnxPolicyRunner recovery_policy_;
+    bool has_recovery_policy_ = false;
+    ControllerMode mode_ = ControllerMode::LOCOMOTION;
+    RecoveryStage rec_stage_ = RecoveryStage::ROLLOVER_RL;
+    double fall_timer_ = 0.0;
+    double recover_ok_timer_ = 0.0;
+    double rec_stage_timer_ = 0.0;
+    std::vector<double> rec_q_start_;
+    std::vector<double> rec_q_fold_;
 
     int root_body_id_ = -1;
     int imu_site_id_ = -1;
@@ -60,6 +85,8 @@ private:
     std::vector<float> obs_buf_;
     std::vector<float> last_action_;
     std::vector<float> action_buf_;
+    std::vector<float> rec_obs_buf_;
+    std::vector<float> rec_last_action_;
     std::vector<double> motor_targets_;
     std::vector<double> ctrl_lowers_;
     std::vector<double> ctrl_uppers_;

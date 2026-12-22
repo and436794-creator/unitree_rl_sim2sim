@@ -7,8 +7,9 @@ namespace unitree_sim2sim {
 
 struct DeployConfig {
     std::string env_name;
-    std::string robot_type = "go1";  // "go1" or "g1"
+    std::string robot_type = "go1";  // "go1", "h1", or "g1"
     std::string policy_onnx;
+    std::string recovery_onnx;       // 可选：跌倒自恢复策略 ONNX（用于双策略 FSM 自动切换）
     std::string xml_path;
 
     double sim_dt = 0.004;

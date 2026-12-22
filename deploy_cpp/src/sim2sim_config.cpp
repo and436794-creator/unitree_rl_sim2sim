@@ -10,6 +10,7 @@ bool loadDeployConfig(const std::string& yaml_path, DeployConfig& out) {
         if (cfg["env_name"])           out.env_name           = cfg["env_name"].as<std::string>();
         if (cfg["robot_type"])         out.robot_type         = cfg["robot_type"].as<std::string>();
         if (cfg["policy_onnx"])        out.policy_onnx        = cfg["policy_onnx"].as<std::string>();
+        if (cfg["recovery_onnx"])      out.recovery_onnx      = cfg["recovery_onnx"].as<std::string>();
         if (cfg["xml_path"])           out.xml_path           = cfg["xml_path"].as<std::string>();
         if (cfg["sim_dt"])             out.sim_dt             = cfg["sim_dt"].as<double>();
         if (cfg["ctrl_dt"])            out.ctrl_dt            = cfg["ctrl_dt"].as<double>();

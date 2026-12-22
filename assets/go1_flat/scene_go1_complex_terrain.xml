@@ -1,0 +1,83 @@
+<mujoco model="go1 complex terrain sim2sim course">
+  <include file="go1_mjx_feetonly.xml"/>
+
+  <statistic center="0 0 0.1" extent="0.8" meansize="0.04"/>
+
+  <visual>
+    <headlight diffuse=".8 .8 .8" ambient=".2 .2 .2" specular="1 1 1"/>
+    <rgba force="1 0 0 1"/>
+    <global azimuth="130" elevation="-20"/>
+    <map force="0.01"/>
+    <scale forcewidth="0.3" contactwidth="0.5" contactheight="0.2"/>
+    <quality shadowsize="8192"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.36 0.52 0.72" rgb2="0.12 0.16 0.22" width="512" height="1024"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+      rgb1="0.28 0.32 0.37" rgb2="0.22 0.26 0.31" markrgb="0.48 0.54 0.60"
+      width="512" height="512"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="2 2" reflectance="0.12"/>
+    <material name="bump_mat" rgba="0.85 0.62 0.14 1" specular="0.3" shininess="0.3"/>
+    <material name="ramp_mat" rgba="0.42 0.48 0.54 1" specular="0.2" shininess="0.2"/>
+    <material name="ice_mat"  rgba="0.58 0.84 0.98 0.95" reflectance="0.35" specular="0.7" shininess="0.8"/>
+    <material name="wood_mat" rgba="0.58 0.42 0.28 1" specular="0.15" shininess="0.2"/>
+    <material name="stair_mat" rgba="0.36 0.52 0.44 1" specular="0.2" shininess="0.2"/>
+  </asset>
+
+  <worldbody>
+    <light directional="true" castshadow="true" pos="4 3 7" dir="-0.3 -0.3 -1" diffuse="0.85 0.85 0.82" specular="0.25 0.25 0.25"/>
+    <light directional="true" castshadow="false" pos="-3 -3 5" dir="0.4 0.3 -1" diffuse="0.32 0.34 0.40" specular="0 0 0"/>
+
+    <!-- Base high-grip lab floor -->
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane" contype="1" conaffinity="0" priority="1"
+      friction="0.75" condim="3"/>
+
+    <!-- ==================== ZONE 1 (x = 1.6..3.4 m): Continuous Speed Bumps / Washboards ==================== -->
+    <geom name="bump_1" type="box" pos="1.65 0 0.016" size="0.065 1.15 0.016" material="bump_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="bump_2" type="box" pos="2.08 0 0.019" size="0.065 1.15 0.019" material="bump_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="bump_3" type="box" pos="2.51 0 0.021" size="0.070 1.15 0.021" material="bump_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="bump_4" type="box" pos="2.96 0 0.019" size="0.065 1.15 0.019" material="bump_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="bump_5" type="box" pos="3.38 0 0.016" size="0.065 1.15 0.016" material="bump_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+
+    <!-- ==================== ZONE 2 (x = 4.0..7.4 m): 10-deg Up-Ramp -> Deck -> 10-deg Down-Ramp ==================== -->
+    <!-- Up-ramp: -10 deg pitch raises +X end from z=0 to z=0.21m -->
+    <geom name="ramp_up"   type="box" pos="4.60 0 0.080" euler="0 -0.1745 0" size="0.62 1.15 0.025" material="ramp_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="ramp_deck" type="box" pos="5.72 0 0.184" size="0.54 1.15 0.025" material="ramp_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="ramp_down" type="box" pos="6.84 0 0.080" euler="0  0.1745 0" size="0.62 1.15 0.025" material="ramp_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+
+    <!-- ==================== ZONE 3 (x = 8.0..10.6 m): Low-Friction Ice Patch (mu = 0.22) ==================== -->
+    <geom name="ice_patch" type="box" pos="9.30 0 0.003" size="1.30 1.20 0.003" material="ice_mat" contype="1" conaffinity="0" priority="2"
+      friction="0.22 0.005 0.0001" condim="3"/>
+
+    <!-- ==================== ZONE 4 (x = 11.1..14.4 m): Uneven Stepping Blocks / Debris ==================== -->
+    <geom name="blk_1"  type="box" pos="11.25  0.30 0.018" size="0.24 0.30 0.018" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="blk_2"  type="box" pos="11.55 -0.28 0.022" size="0.26 0.32 0.022" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="blk_3"  type="box" pos="11.95  0.15 0.024" size="0.28 0.36 0.024" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="blk_4"  type="box" pos="12.40 -0.20 0.019" size="0.25 0.35 0.019" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="blk_5"  type="box" pos="12.85  0.26 0.023" size="0.26 0.32 0.023" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="blk_6"  type="box" pos="13.25 -0.10 0.017" size="0.28 0.40 0.017" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+    <geom name="blk_7"  type="box" pos="13.75  0.05 0.021" size="0.24 0.45 0.021" material="wood_mat" contype="1" conaffinity="0" friction="0.75" condim="3"/>
+
+    <!-- ==================== SIDE ZONE (y = +2.3 m): 3-Step Mini Staircase (4.2 cm risers) ==================== -->
+    <geom name="stair_1" type="box" pos="2.20 2.30 0.021" size="0.18 0.90 0.021" material="stair_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="stair_2" type="box" pos="2.56 2.30 0.042" size="0.18 0.90 0.042" material="stair_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="stair_3" type="box" pos="2.92 2.30 0.063" size="0.18 0.90 0.063" material="stair_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="stair_top" type="box" pos="3.55 2.30 0.063" size="0.45 0.90 0.063" material="stair_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="stair_d3" type="box" pos="4.18 2.30 0.042" size="0.18 0.90 0.042" material="stair_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+    <geom name="stair_d2" type="box" pos="4.54 2.30 0.021" size="0.18 0.90 0.021" material="stair_mat" contype="1" conaffinity="0" friction="0.80" condim="3"/>
+  </worldbody>
+
+  <include file="sensor_feet.xml"/>
+
+  <keyframe>
+    <key name="home" qpos="
+    0 0 0.278
+    1 0 0 0
+    0.1 0.9 -1.8
+    -0.1 0.9 -1.8
+    0.1 0.9 -1.8
+    -0.1 0.9 -1.8"
+      ctrl="0.1 0.9 -1.8 -0.1 0.9 -1.8 0.1 0.9 -1.8 -0.1 0.9 -1.8"/>
+  </keyframe>
+</mujoco>

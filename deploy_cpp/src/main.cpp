@@ -39,6 +39,7 @@ bool g_request_reset = false;
 bool g_cruise_mode = false; // false = 游戏式按住即走松手即停（极灵敏）；true = 巡航定速模式
 double g_push_timer = 0.0;
 double g_push_force_y = 0.0;
+double g_push_torque_x = 0.0;
 
 void mouse_button(GLFWwindow* window, int, int, int) {
     g_btn_left  = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT)   == GLFW_PRESS);
@@ -83,11 +84,18 @@ void keyboard(GLFWwindow* window, int key, int, int act, int) {
     } else if (key == GLFW_KEY_SPACE) {
         g_push_timer = 0.18;
         g_push_force_y = (g_push_force_y >= 0.0) ? -65.0 : 65.0;
+        g_push_torque_x = 0.0;
         std::cout << "[Perturbation] Applied lateral impulse Fy = " << g_push_force_y << " N for 0.18 s\n";
     } else if (key == GLFW_KEY_K) {
         g_push_timer = 0.18;
         g_push_force_y = (g_push_force_y >= 0.0) ? -120.0 : 120.0;
+        g_push_torque_x = 0.0;
         std::cout << "[Perturbation] Applied HEAVY lateral impulse Fy = " << g_push_force_y << " N for 0.18 s\n";
+    } else if (key == GLFW_KEY_F) {
+        g_push_timer = 0.24;
+        g_push_force_y = -240.0;
+        g_push_torque_x = 45.0;
+        std::cout << "[Perturbation] Applied KNOCKDOWN FLIP impulse (Fy=-240 N, Tx=+45 Nm) -> Watch Auto Fall-Recovery FSM!\n";
     } else if (key == GLFW_KEY_R) {
         g_request_reset = true;
     } else if (key == GLFW_KEY_ESCAPE) {
@@ -310,7 +318,7 @@ int main(int argc, char** argv) {
     std::cout << "Controls:\n"
               << "  Hold [W/S/A/D/Q/E] or Arrows: Instant Responsive Teleop (release to stop)\n"
               << "  [1] Cruise 0.8 m/s  [2] Cruise 1.2 m/s  [X] Stop\n"
-              << "  [Space] +-65N Push  [K] +-120N Heavy Push  [R] Reset\n";
+              << "  [Space] +-65N Push  [K] +-120N Heavy Push  [F] Knockdown Flip (FSM Self-Right)  [R] Reset\n";
 
     RobotTelemetry last_telem;
     while (!glfwWindowShouldClose(window)) {
@@ -325,10 +333,14 @@ int main(int argc, char** argv) {
         mjtNum simstart = g_d->time;
         while (g_d->time - simstart < 1.0 / 60.0) {
             if (g_push_timer > 0.0) {
-                if (ctrl.rootBodyId() >= 0) g_d->xfrc_applied[6 * ctrl.rootBodyId() + 1] = g_push_force_y;
+                if (ctrl.rootBodyId() >= 0) {
+                    g_d->xfrc_applied[6 * ctrl.rootBodyId() + 1] = g_push_force_y;
+                    g_d->xfrc_applied[6 * ctrl.rootBodyId() + 3] = g_push_torque_x;
+                }
                 g_push_timer -= g_m->opt.timestep;
             } else if (ctrl.rootBodyId() >= 0) {
                 g_d->xfrc_applied[6 * ctrl.rootBodyId() + 1] = 0.0;
+                g_d->xfrc_applied[6 * ctrl.rootBodyId() + 3] = 0.0;
             }
 
             ctrl.step(g_m, g_d, g_cmd, last_telem);
@@ -355,14 +367,15 @@ int main(int argc, char** argv) {
 
         std::ostringstream hud;
         hud << std::fixed << std::setprecision(2)
-            << "Env: " << g_cfg.env_name << " | 50Hz ONNX + " << static_cast<int>(1.0 / g_cfg.sim_dt) << "Hz MuJoCo (Full Collision)\n"
+            << "Env: " << g_cfg.env_name << " | 50Hz ONNX + " << static_cast<int>(1.0 / g_cfg.sim_dt) << "Hz MuJoCo"
+            << " | FSM: " << (last_telem.mode == ControllerMode::RECOVERY ? "RECOVERY (SELF-RIGHTING!)" : "LOCOMOTION") << "\n"
             << "Teleop [" << (g_cruise_mode ? "CRUISE 1/2" : "HOLD WASD/QE") << "]: vx=" << g_cmd.x() << " vy=" << g_cmd.y() << " wz=" << g_cmd.z() << "\n"
             << "Act: vx=" << last_telem.base_lin_vel.x()
             << " vy=" << last_telem.base_lin_vel.y()
             << " wz=" << last_telem.base_ang_vel.z()
             << " | z=" << last_telem.base_height << "m\n"
             << "ONNX Infer: " << std::setprecision(1) << last_telem.infer_us << " us"
-            << " | [Space]=65N Push" << (g_push_timer > 0.0 ? " [PUSHING!]" : "")
+            << " | [Space]=65N [K]=120N [F]=Flip" << (g_push_timer > 0.0 ? " [PUSHING!]" : "")
             << " | [R]=Reset";
         mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, hud.str().c_str(), nullptr, &g_con);
 

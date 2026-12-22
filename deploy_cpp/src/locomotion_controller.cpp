@@ -1,6 +1,7 @@
 #include "locomotion_controller.hpp"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 
 namespace unitree_sim2sim {
@@ -49,7 +50,28 @@ bool LocomotionController::init(const mjModel* m, const DeployConfig& cfg) {
     obs_buf_.assign(static_cast<size_t>(cfg_.num_obs), 0.0f);
     last_action_.assign(static_cast<size_t>(cfg_.num_actions), 0.0f);
     action_buf_.assign(static_cast<size_t>(cfg_.num_actions), 0.0f);
+    rec_obs_buf_.assign(42, 0.0f);
+    rec_last_action_.assign(static_cast<size_t>(cfg_.num_actions), 0.0f);
+    rec_q_start_ = cfg_.default_angles;
+    rec_q_fold_  = cfg_.default_angles;
     motor_targets_ = cfg_.default_angles;
+    has_recovery_policy_ = false;
+    mode_ = ControllerMode::LOCOMOTION;
+    rec_stage_ = RecoveryStage::ROLLOVER_RL;
+    fall_timer_ = 0.0;
+    recover_ok_timer_ = 0.0;
+    rec_stage_timer_ = 0.0;
+    if (!cfg_.recovery_onnx.empty() && cfg_.robot_type == "go1") {
+        std::ifstream ftest(cfg_.recovery_onnx);
+        if (ftest.good()) {
+            ftest.close();
+            if (recovery_policy_.init(cfg_.recovery_onnx, 42, cfg_.num_actions)) {
+                has_recovery_policy_ = true;
+                std::cout << "[FSM] Loaded Fall-Recovery Policy: " << cfg_.recovery_onnx
+                          << " (Auto LOCOMOTION <-> RECOVERY enabled)\n";
+            }
+        }
+    }
     step_counter_ = 0;
     gait_phase_ = 0.0;
     reflex_timer_ = 0.0;
@@ -88,10 +110,16 @@ void LocomotionController::reset(mjModel* m, mjData* d) {
     }
     std::fill(last_action_.begin(), last_action_.end(), 0.0f);
     std::fill(action_buf_.begin(), action_buf_.end(), 0.0f);
+    std::fill(rec_last_action_.begin(), rec_last_action_.end(), 0.0f);
     step_counter_ = 0;
     gait_phase_ = 0.0;
     reflex_timer_ = 0.0;
     reflex_active_ = false;
+    mode_ = ControllerMode::LOCOMOTION;
+    rec_stage_ = RecoveryStage::ROLLOVER_RL;
+    fall_timer_ = 0.0;
+    recover_ok_timer_ = 0.0;
+    rec_stage_timer_ = 0.0;
     mj_forward(m, d);
 }
 
@@ -261,6 +289,43 @@ void LocomotionController::buildObservation(
     }
 }
 
+void LocomotionController::buildRecoveryObservation(
+    const mjModel* m,
+    const mjData* d,
+    RobotTelemetry& telem
+) {
+    // Go1Getup 精确 42 维观测: [gyro(3), gravity(3), q-q0(12), qd(12), rec_last_act(12)]
+    Eigen::Vector3d linvel = readSensorVec3(m, d, local_linvel_sensor_);
+    Eigen::Vector3d gyro   = readSensorVec3(m, d, gyro_sensor_);
+    Eigen::Vector3d gravity(0.0, 0.0, -1.0);
+    if (imu_site_id_ >= 0) {
+        const double* R = d->site_xmat + 9 * imu_site_id_;
+        gravity = Eigen::Vector3d(-R[6], -R[7], -R[8]);
+    }
+    telem.base_lin_vel = linvel;
+    telem.base_ang_vel = gyro;
+    telem.projected_gravity = gravity;
+    telem.base_height = d->qpos[2];
+
+    int idx = 0;
+    auto push3 = [&](const Eigen::Vector3d& v) {
+        rec_obs_buf_[static_cast<size_t>(idx++)] = static_cast<float>(v.x());
+        rec_obs_buf_[static_cast<size_t>(idx++)] = static_cast<float>(v.y());
+        rec_obs_buf_[static_cast<size_t>(idx++)] = static_cast<float>(v.z());
+    };
+    push3(gyro);
+    push3(gravity);
+    for (int i = 0; i < cfg_.num_actions; ++i) {
+        rec_obs_buf_[static_cast<size_t>(idx++)] = static_cast<float>(d->qpos[7 + i] - cfg_.default_angles[static_cast<size_t>(i)]);
+    }
+    for (int i = 0; i < cfg_.num_actions; ++i) {
+        rec_obs_buf_[static_cast<size_t>(idx++)] = static_cast<float>(d->qvel[6 + i]);
+    }
+    for (int i = 0; i < cfg_.num_actions; ++i) {
+        rec_obs_buf_[static_cast<size_t>(idx++)] = rec_last_action_[static_cast<size_t>(i)];
+    }
+}
+
 void LocomotionController::step(
     const mjModel* m,
     mjData* d,
@@ -268,68 +333,176 @@ void LocomotionController::step(
     RobotTelemetry& telem
 ) {
     if (step_counter_ % cfg_.control_decimation == 0) {
-        buildObservation(m, d, cmd_vel, telem);
-
-        // 形态学 Z2 矢状面对称（仅对旧版 48 维无时钟策略启用；50 维相位小跑策略已原生左右对称且保持时钟连续）
-        const bool use_go1_mirror = (cfg_.robot_type == "go1" && cfg_.num_obs == 48 &&
-                                     cfg_.num_actions == 12 && cmd_vel.y() < -0.02);
-        auto mirrorGo1Joint12 = [](float* v) {
-            constexpr int kPerm[12] = {3, 4, 5, 0, 1, 2, 9, 10, 11, 6, 7, 8};
-            constexpr float kSign[12] = {-1.f, 1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f, 1.f};
-            float tmp[12];
-            for (int i = 0; i < 12; ++i) tmp[i] = v[kPerm[i]] * kSign[i];
-            for (int i = 0; i < 12; ++i) v[i] = tmp[i];
-        };
-        if (use_go1_mirror) {
-            obs_buf_[1]  = -obs_buf_[1];  // linvel vy
-            obs_buf_[3]  = -obs_buf_[3];  // gyro wx
-            obs_buf_[5]  = -obs_buf_[5];  // gyro wz
-            obs_buf_[7]  = -obs_buf_[7];  // gravity gy
-            mirrorGo1Joint12(obs_buf_.data() + 9);   // q - q0
-            mirrorGo1Joint12(obs_buf_.data() + 21);  // dq
-            mirrorGo1Joint12(obs_buf_.data() + 33);  // last_action
-            obs_buf_[46] = -obs_buf_[46]; // cmd vy
-            obs_buf_[47] = -obs_buf_[47]; // cmd wz
-            if (cfg_.num_obs == 50) {
-                obs_buf_[48] = -obs_buf_[48]; // cos(phi + pi) = -cos(phi)
-                obs_buf_[49] = -obs_buf_[49]; // sin(phi + pi) = -sin(phi)
+        // 多策略分层有限状态机（Hierarchical FSM）：
+        // LOCOMOTION_RL -> (跌倒检测) -> ROLLOVER_RL -> FOLD_KNEES -> ALIGN_LEGS -> STANDUP_PD -> LOCOMOTION_RL
+        Eigen::Vector3d upvec = (upvector_sensor_ >= 0) ? readSensorVec3(m, d, upvector_sensor_) : Eigen::Vector3d(0, 0, 1);
+        Eigen::Vector3d gyro_now = readSensorVec3(m, d, gyro_sensor_);
+        if (has_recovery_policy_ && mode_ == ControllerMode::LOCOMOTION) {
+            const bool is_down = (upvec.z() < 0.35) || (d->qpos[2] < 0.15);
+            if (is_down) {
+                fall_timer_ += cfg_.ctrl_dt;
+                if (fall_timer_ >= 0.25) {
+                    mode_ = ControllerMode::RECOVERY;
+                    rec_stage_ = RecoveryStage::ROLLOVER_RL;
+                    std::fill(rec_last_action_.begin(), rec_last_action_.end(), 0.0f);
+                    recover_ok_timer_ = 0.0;
+                    rec_stage_timer_ = 0.0;
+                    std::cout << "[FSM] Fall detected (up_z=" << upvec.z() << ", z=" << d->qpos[2]
+                              << "m) -> Switching LOCOMOTION -> RECOVERY (Stage 1: ROLLOVER_RL)\n";
+                }
+            } else {
+                fall_timer_ = 0.0;
             }
         }
 
-        last_infer_us_ = policy_.infer(obs_buf_, action_buf_);
-        if (use_go1_mirror) {
-            mirrorGo1Joint12(action_buf_.data());
-        }
+        if (mode_ == ControllerMode::RECOVERY && has_recovery_policy_) {
+            static constexpr double kPreRecQ[12] = {
+                -0.35, 1.18, -2.78,  0.36, 1.18, -2.78,
+                -0.38, 1.17, -2.78,  0.39, 1.16, -2.78
+            };
+            auto quinticS = [](double t, double dur) {
+                double u = std::clamp(t / dur, 0.0, 1.0);
+                return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+            };
+            buildRecoveryObservation(m, d, telem);
+            telem.cmd_vel = cmd_vel;
+            telem.fallen = false;
 
-        for (int i = 0; i < cfg_.num_actions; ++i) {
-            float a = std::clamp(action_buf_[static_cast<size_t>(i)], -1.0f, 1.0f);
-            last_action_[static_cast<size_t>(i)] = a;
-            if (cfg_.robot_type == "h1") {
-                // H1JoystickGaitTracking 采用增量位置控制: ctrl = clip(ctrl + act * scale, lower, upper)
-                double next_target = d->ctrl[i] + static_cast<double>(a) * cfg_.action_scale;
-                motor_targets_[static_cast<size_t>(i)] = std::clamp(
-                    next_target,
-                    ctrl_lowers_[static_cast<size_t>(i)],
-                    ctrl_uppers_[static_cast<size_t>(i)]
-                );
-            } else {
-                motor_targets_[static_cast<size_t>(i)] =
-                    cfg_.default_angles[static_cast<size_t>(i)] + static_cast<double>(a) * cfg_.action_scale;
-            }
-        }
-        if (cfg_.robot_type == "go1") {
-            if (cmd_vel.norm() > 0.05 || reflex_active_) {
-                gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * 2.5 * cfg_.ctrl_dt,
-                                        2.0 * 3.14159265358979323846);
-            } else {
-                gait_phase_ = 0.0;
+            if (rec_stage_ == RecoveryStage::ROLLOVER_RL) {
+                last_infer_us_ = recovery_policy_.infer(rec_obs_buf_, action_buf_);
+                for (int i = 0; i < cfg_.num_actions; ++i) {
+                    float a = std::clamp(action_buf_[static_cast<size_t>(i)], -1.0f, 1.0f);
+                    rec_last_action_[static_cast<size_t>(i)] = a;
+                    double target = d->qpos[7 + i] + static_cast<double>(a) * 0.5;
+                    motor_targets_[static_cast<size_t>(i)] = std::clamp(
+                        target,
+                        ctrl_lowers_[static_cast<size_t>(i)],
+                        ctrl_uppers_[static_cast<size_t>(i)]
+                    );
+                }
+                if (upvec.z() > 0.85 && gyro_now.norm() < 1.8) {
+                    recover_ok_timer_ += cfg_.ctrl_dt;
+                    if (recover_ok_timer_ >= 0.35) {
+                        rec_stage_ = RecoveryStage::FOLD_KNEES;
+                        rec_stage_timer_ = 0.0;
+                        for (int i = 0; i < cfg_.num_actions; ++i) {
+                            rec_q_start_[static_cast<size_t>(i)] = d->qpos[7 + i];
+                            rec_q_fold_[static_cast<size_t>(i)]  = d->qpos[7 + i];
+                        }
+                        for (int leg = 0; leg < 4; ++leg) rec_q_fold_[static_cast<size_t>(3 * leg + 2)] = -2.78;
+                        std::cout << "[FSM] Upright flipped -> Stage 2: FOLD_KNEES\n";
+                    }
+                } else {
+                    recover_ok_timer_ = 0.0;
+                }
+            } else if (rec_stage_ == RecoveryStage::FOLD_KNEES) {
+                rec_stage_timer_ += cfg_.ctrl_dt;
+                double s = quinticS(rec_stage_timer_, 0.35);
+                for (int i = 0; i < cfg_.num_actions; ++i) {
+                    motor_targets_[static_cast<size_t>(i)] =
+                        (1.0 - s) * rec_q_start_[static_cast<size_t>(i)] + s * rec_q_fold_[static_cast<size_t>(i)];
+                }
+                if (rec_stage_timer_ >= 0.40) {
+                    rec_stage_ = RecoveryStage::ALIGN_LEGS;
+                    rec_stage_timer_ = 0.0;
+                    for (int i = 0; i < cfg_.num_actions; ++i) rec_q_start_[static_cast<size_t>(i)] = d->qpos[7 + i];
+                    std::cout << "[FSM] Knees tucked -> Stage 3: ALIGN_LEGS\n";
+                }
+            } else if (rec_stage_ == RecoveryStage::ALIGN_LEGS) {
+                rec_stage_timer_ += cfg_.ctrl_dt;
+                double s = quinticS(rec_stage_timer_, 0.50);
+                for (int i = 0; i < cfg_.num_actions; ++i) {
+                    motor_targets_[static_cast<size_t>(i)] =
+                        (1.0 - s) * rec_q_start_[static_cast<size_t>(i)] + s * kPreRecQ[i];
+                }
+                if (rec_stage_timer_ >= 0.55) {
+                    rec_stage_ = RecoveryStage::STANDUP_PD;
+                    rec_stage_timer_ = 0.0;
+                    for (int i = 0; i < cfg_.num_actions; ++i) rec_q_start_[static_cast<size_t>(i)] = d->qpos[7 + i];
+                    std::cout << "[FSM] Feet planted -> Stage 4: STANDUP_PD\n";
+                }
+            } else { // STANDUP_PD
+                rec_stage_timer_ += cfg_.ctrl_dt;
+                double s = quinticS(rec_stage_timer_, 0.70);
+                for (int i = 0; i < cfg_.num_actions; ++i) {
+                    motor_targets_[static_cast<size_t>(i)] =
+                        (1.0 - s) * rec_q_start_[static_cast<size_t>(i)] + s * cfg_.default_angles[static_cast<size_t>(i)];
+                }
+                if (rec_stage_timer_ >= 0.80) {
+                    if (upvec.z() < 0.75) {
+                        rec_stage_ = RecoveryStage::ROLLOVER_RL;
+                        recover_ok_timer_ = 0.0;
+                        std::fill(rec_last_action_.begin(), rec_last_action_.end(), 0.0f);
+                    } else {
+                        mode_ = ControllerMode::LOCOMOTION;
+                        std::fill(last_action_.begin(), last_action_.end(), 0.0f);
+                        gait_phase_ = 0.0;
+                        fall_timer_ = 0.0;
+                        reflex_timer_ = 0.0;
+                        reflex_active_ = false;
+                        std::cout << "[FSM] Fully recovered (z=" << d->qpos[2]
+                                  << "m, up_z=" << upvec.z() << ") -> Resuming LOCOMOTION!\n";
+                    }
+                }
             }
         } else {
-            gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * gait_freq_ * cfg_.ctrl_dt,
-                                    2.0 * 3.14159265358979323846);
+            buildObservation(m, d, cmd_vel, telem);
+
+            // 形态学 Z2 矢状面对称（仅对旧版 48 维无时钟策略启用；50 维相位小跑策略已原生左右对称且保持时钟连续）
+            const bool use_go1_mirror = (cfg_.robot_type == "go1" && cfg_.num_obs == 48 &&
+                                         cfg_.num_actions == 12 && cmd_vel.y() < -0.02);
+            auto mirrorGo1Joint12 = [](float* v) {
+                constexpr int kPerm[12] = {3, 4, 5, 0, 1, 2, 9, 10, 11, 6, 7, 8};
+                constexpr float kSign[12] = {-1.f, 1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f, 1.f};
+                float tmp[12];
+                for (int i = 0; i < 12; ++i) tmp[i] = v[kPerm[i]] * kSign[i];
+                for (int i = 0; i < 12; ++i) v[i] = tmp[i];
+            };
+            if (use_go1_mirror) {
+                obs_buf_[1]  = -obs_buf_[1];  // linvel vy
+                obs_buf_[3]  = -obs_buf_[3];  // gyro wx
+                obs_buf_[5]  = -obs_buf_[5];  // gyro wz
+                obs_buf_[7]  = -obs_buf_[7];  // gravity gy
+                mirrorGo1Joint12(obs_buf_.data() + 9);   // q - q0
+                mirrorGo1Joint12(obs_buf_.data() + 21);  // dq
+                mirrorGo1Joint12(obs_buf_.data() + 33);  // last_action
+                obs_buf_[46] = -obs_buf_[46]; // cmd vy
+                obs_buf_[47] = -obs_buf_[47]; // cmd wz
+            }
+
+            last_infer_us_ = policy_.infer(obs_buf_, action_buf_);
+            if (use_go1_mirror) {
+                mirrorGo1Joint12(action_buf_.data());
+            }
+
+            for (int i = 0; i < cfg_.num_actions; ++i) {
+                float a = std::clamp(action_buf_[static_cast<size_t>(i)], -1.0f, 1.0f);
+                last_action_[static_cast<size_t>(i)] = a;
+                if (cfg_.robot_type == "h1") {
+                    double next_target = d->ctrl[i] + static_cast<double>(a) * cfg_.action_scale;
+                    motor_targets_[static_cast<size_t>(i)] = std::clamp(
+                        next_target,
+                        ctrl_lowers_[static_cast<size_t>(i)],
+                        ctrl_uppers_[static_cast<size_t>(i)]
+                    );
+                } else {
+                    motor_targets_[static_cast<size_t>(i)] =
+                        cfg_.default_angles[static_cast<size_t>(i)] + static_cast<double>(a) * cfg_.action_scale;
+                }
+            }
+            if (cfg_.robot_type == "go1") {
+                if (cmd_vel.norm() > 0.05 || reflex_active_) {
+                    gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * 2.5 * cfg_.ctrl_dt,
+                                            2.0 * 3.14159265358979323846);
+                } else {
+                    gait_phase_ = 0.0;
+                }
+            } else {
+                gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * gait_freq_ * cfg_.ctrl_dt,
+                                        2.0 * 3.14159265358979323846);
+            }
         }
     } else {
-        // 非推理子步也更新遥测以保证 250/500 Hz 监控准确
         telem.cmd_vel = cmd_vel;
         telem.base_lin_vel = readSensorVec3(m, d, local_linvel_sensor_);
         telem.base_ang_vel = readSensorVec3(m, d, gyro_sensor_);
@@ -343,6 +516,7 @@ void LocomotionController::step(
     }
     telem.infer_us = last_infer_us_;
     telem.max_ctrl_torque = max_tau;
+    telem.mode = mode_;
     ++step_counter_;
 }
 
