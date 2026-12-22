@@ -53,6 +53,8 @@ private:
     double gait_phase_ = 0.0;
     double gait_freq_ = 1.35;
     double foot_height_ = 0.16;
+    double reflex_timer_ = 0.0;
+    bool reflex_active_ = false;
     double last_infer_us_ = 0.0;
 
     std::vector<float> obs_buf_;

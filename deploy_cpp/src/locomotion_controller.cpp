@@ -52,6 +52,8 @@ bool LocomotionController::init(const mjModel* m, const DeployConfig& cfg) {
     motor_targets_ = cfg_.default_angles;
     step_counter_ = 0;
     gait_phase_ = 0.0;
+    reflex_timer_ = 0.0;
+    reflex_active_ = false;
     last_infer_us_ = 0.0;
 
     std::cout << "[LocomotionController] Initialized for " << cfg_.env_name
@@ -88,6 +90,8 @@ void LocomotionController::reset(mjModel* m, mjData* d) {
     std::fill(action_buf_.begin(), action_buf_.end(), 0.0f);
     step_counter_ = 0;
     gait_phase_ = 0.0;
+    reflex_timer_ = 0.0;
+    reflex_active_ = false;
     mj_forward(m, d);
 }
 
@@ -212,6 +216,31 @@ void LocomotionController::buildObservation(
         }
     } else {
         // Go1 观测顺序 (48维或50维相位小跑): [linvel(3), gyro(3), gravity(3), q-q0(12), qd(12), last_act(12), cmd(3), optional cos/sin(phi)(2)]
+        // 外力扰动反射（Push-Recovery Reflex Stepping，模仿实机 Capture-Point 保护机制）：
+        // 当站立状态下检测到机身受冲击（横向/纵向速度 > 0.12 m/s 或倾角 > 4° 或角速度 > 0.6 rad/s），
+        // 立刻唤醒 2.5 Hz 对角小跑步态时钟并注入顺应性速度阻尼，主动跨步卸力后再平稳恢复四足站立
+        Eigen::Vector3d eff_cmd = cmd_vel;
+        bool moving = (cmd_vel.norm() > 0.05);
+        if (cfg_.num_obs >= 50) {
+            const bool disturbed = (linvel.head<2>().norm() > 0.12) ||
+                                   (gravity.head<2>().norm() > 0.07) ||
+                                   (gyro.head<2>().norm() > 0.60);
+            if (!moving && disturbed) {
+                reflex_timer_ = 0.80;
+            } else {
+                reflex_timer_ = std::max(0.0, reflex_timer_ - cfg_.ctrl_dt);
+            }
+            reflex_active_ = (!moving && reflex_timer_ > 0.0);
+            if (reflex_active_) {
+                moving = true;
+                eff_cmd.x() = std::clamp(0.35 * linvel.x(), -0.4, 0.4);
+                eff_cmd.y() = std::clamp(0.35 * linvel.y(), -0.4, 0.4);
+                eff_cmd.z() = 0.0;
+            }
+        } else {
+            reflex_active_ = false;
+        }
+
         push3(linvel);
         push3(gyro);
         push3(gravity);
@@ -224,9 +253,8 @@ void LocomotionController::buildObservation(
         for (int i = 0; i < cfg_.num_actions; ++i) {
             obs_buf_[static_cast<size_t>(idx++)] = last_action_[static_cast<size_t>(i)];
         }
-        push3(cmd_vel);
+        push3(eff_cmd);
         if (idx + 2 <= cfg_.num_obs) {
-            const bool moving = (cmd_vel.norm() > 0.05);
             obs_buf_[static_cast<size_t>(idx++)] = moving ? static_cast<float>(std::cos(gait_phase_)) : 1.0f;
             obs_buf_[static_cast<size_t>(idx++)] = moving ? static_cast<float>(std::sin(gait_phase_)) : 0.0f;
         }
@@ -290,7 +318,7 @@ void LocomotionController::step(
             }
         }
         if (cfg_.robot_type == "go1") {
-            if (cmd_vel.norm() > 0.05) {
+            if (cmd_vel.norm() > 0.05 || reflex_active_) {
                 gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * 2.5 * cfg_.ctrl_dt,
                                         2.0 * 3.14159265358979323846);
             } else {
