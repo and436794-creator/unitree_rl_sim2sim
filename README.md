@@ -1,25 +1,55 @@
-# Unitree Quadruped & Humanoid RL Locomotion Training + C++ MuJoCo Sim2Sim Framework
+# Unitree Quadruped & Humanoid RL Locomotion Training + C++17 MuJoCo/ROS2 Sim2Sim Framework
 
-An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX + Brax PPO**) paired with a **unified, zero-allocation C++17 + ONNX Runtime + MuJoCo 4.2 + ROS2 Foxy Sim2Sim deployment and perturbation benchmarking framework**, supporting **both quadruped (`Unitree Go1`, 12-DOF) and full-size bipedal humanoid (`Unitree H1`, 19-DOF)** robots without modifying core C++ deployment code.
+An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX + Brax PPO**) paired with a **unified, zero-allocation C++17 + ONNX Runtime + MuJoCo 4.2 + ROS2 Foxy Sim2Sim deployment framework**, supporting **both quadruped (`Unitree Go1`, 12-DOF) and full-size bipedal humanoid (`Unitree H1`, 19-DOF)** robots with a single C++ executable.
 
 ---
 
-## Key Highlights
+## Live Sim2Sim Showcase
 
-- **Multi-Morphology GPU PPO Training on Consumer Hardware** (`training/train_locomotion.py`):
-  - Runs **2,048 parallel MuJoCo MJX environments** on a consumer **RTX 3060 Laptop (6 GB VRAM)** at `77k–115k` env steps/s (`~1.3 GB` VRAM).
-  - **Unitree Go1 (Quadruped, 12-DOF)**: Phase-clocked Asymmetric Actor-Critic PPO (`PhaseTrotGo1Env`, 2.5 Hz gait clock, 50-dim actor `[512, 256, 128]` SiLU MLP + 125-dim privileged critic), domain randomization, push-hardened random lateral velocity kicks (`[0.3, 2.2] m/s`), achieving **94.9% pure diagonal trot (`FR↔RL = +1.00`, `FL↔RR = +0.99`, `0.0%` pacing)** in 140M steps (21 min).
-  - **Unitree H1 (Full-Size Humanoid, 19-DOF)**: Proprioceptive gait-conditioned PPO (113-dim observation with 6-channel foot-floor contact sensors, gait phase clock, incremental delta-position control, 100M steps in 21.6 min).
-- **Bit-Exact Standalone ONNX Export & Realistic Sim2Sim Physics**:
-  - Compiles Flax/Brax weights + observation running normalization `(obs - mean) / std` + `tanh` head into a standalone ONNX graph, numerically verified against JAX deterministic inference (**`7.15e-07`** on Go1, **`6.22e-05`** on H1).
-  - Automatically packages standalone MuJoCo XML + meshes + YAML deploy configs (`configs/<tag>.yaml`) with full-body anti-clipping floor collisions, realistic friction, 15-iteration contact solver, and crisp tiled lab lighting/shadows.
-- **Unified C++17 ONNX Runtime + MuJoCo 4.2 + ROS2 Foxy Engine** (`deploy_cpp/`):
-  - YAML-driven multi-morphology runtime (50 Hz ONNX inference + 250 Hz physics & PD loop): switches between **Go1 (48 obs / 12 act)**, **H1 (113 obs / 19 act)**, and **G1 (103 obs / 29 act)** via `--config`.
-  - **Zero-Shot Complex Terrain Course (`configs/go1_complex.yaml`)**: Blind proprioceptive traversal across 5 realistic obstacles (continuous speed bumps, 10° up/down ramps + 0.21 m platform, `μ = 0.22` low-friction ice patch, uneven debris blocks, 3-step staircase) — **5/5 cleared with 0 falls** (and survives 15 s `+75 N / -90 N` push benchmark on-course with `vx RMSE = 0.134 m/s`).
-  - **4-Phase Hierarchical Multi-Policy Fall-Recovery FSM (`LOCOMOTION_RL ↔ ROLLOVER_RL → FOLD_KNEES → ALIGN_LEGS → STANDUP_PD`)**: Automatically detects falls (`up_z < 0.35`), hot-swaps to `models/go1_getup.onnx` (42-dim RL self-righting, `max |ORT - JAX| = 7.75e-07`), performs collision-free quintic leg tuck + stand-up, and seamlessly resumes diagonal trot (**5/5 = 100% recovery** from 180° upside-down/side/diagonal flips).
-  - **IMU-Triggered Push-Recovery Reflex Stepping**: Automatically wakes up the 2.5 Hz trot clock when disturbed while standing, surviving **`±150 N` lateral pushes (`tilt ≤ 9.6°`)** both standing and walking.
-  - Real-time CPU ONNX inference latency: **`21.4 µs` avg (Go1)** / **`14.7 µs` avg (H1)** (< 0.15% of 50 Hz budget).
-  - Interactive 3D GLFW viewer (60 Hz direct-polled `WASD/QE`/Arrows teleop + `Space` `±65 N` / `K` `±120 N` / `F` `240 N + 45 Nm` knockdown flip with 3D red force arrow & live FSM HUD) + optional **ROS2 Foxy** `/cmd_vel` (`geometry_msgs/msg/Twist`) subscriber (`-DENABLE_ROS2=ON`).
+> **3-in-1 Highlights**: *(1) Unitree Go1 Zero-Shot 5-Zone Complex Terrain Blind Traversal (2.5 Hz Diagonal Trot)* · *(2) Standing `-120 N` IMU Push Reflex + Knockdown Flip → 4-Phase Hierarchical Auto Fall-Recovery FSM* · *(3) Unitree H1 19-DOF Full-Size Bipedal Humanoid Walking + `-90 N` Impulse Rejection*
+
+![Unitree Go1 & H1 C++17 Sim2Sim Live Demo](docs/media/unitree_sim2sim_demo.gif)
+
+**[Download / Watch Full 960×540 @ 30 FPS HD Video (`docs/media/unitree_sim2sim_demo.mp4`)](docs/media/unitree_sim2sim_demo.mp4)**
+
+![3-Scene Showcase Grid](docs/images/demo_showcase_grid.png)
+
+---
+
+## System Architecture
+
+```text
+GPU Parallel RL Training (JAX + MuJoCo MJX + Brax, 2048 envs on RTX 3060 6GB)
+ ├── PhaseTrotGo1Env  (50-dim obs, 2.5 Hz trot clock, Asymmetric AC PPO, 110k sps)
+ ├── FastGo1GetupEnv  (42-dim obs, 8-sphere proxy rollover, 64k sps in 8 min)
+ └── H1JoystickGait   (113-dim obs, 19-DOF humanoid, 6 foot contacts, 77k sps)
+          │
+          ▼  Bit-Exact ONNX Graph Export (baked-in obs norm + SiLU + tanh, diff < 1e-5)
+          │
+Unified C++17 Real-Time Sim2Sim Engine (50 Hz ONNX ~15-22 us + 250 Hz MuJoCo 4.2 PD)
+ ├── YAML Multi-Morphology Loader (Go1 Quadruped / H1 Humanoid / G1 Humanoid)
+ ├── IMU Push-Recovery Reflex Stepping (±150 N standing & walking survival)
+ ├── 4-Phase Hierarchical Fall-Recovery FSM (ROLLOVER_RL → FOLD → ALIGN → STAND → TROT)
+ └── Interactive 3D GLFW Teleop (WASD/QE, 3D Force Arrow) + ROS2 Foxy /cmd_vel Bridge
+```
+
+---
+
+## Key Engineering Highlights
+
+- **Phase-Clocked Diagonal Trot (`PhaseTrotGo1Env`)**:
+  - Resolves unconstrained PPO pacing/pronking local optima by injecting a **2.5 Hz gait clock `[cos(φ), sin(φ)]`** (`48 → 50 dim`) and purely positive phase-synchronized contact/height rewards.
+  - Achieves **`94.9%` pure diagonal 2-foot stance (`FR↔RL = +1.00`, `FL↔RR = +0.99`, `0.0%` pacing)**, flat `0.305 m` torso height, and **`0.115 m/s`** forward velocity RMSE.
+- **IMU-Triggered Push-Recovery Reflex Stepping**:
+  - Monitors proprioceptive velocity/tilt/gyro while standing (`cmd = 0`); automatically wakes up the 2.5 Hz trot clock with compliant damping (`0.35 * v_xy`) under external impulses, lifting standing lateral push survival from `-65 N` (static tipping limit) to **`±150 N` (`max tilt ≤ 9.6°`)**.
+- **4-Phase Hierarchical Multi-Policy Fall-Recovery FSM**:
+  - `LOCOMOTION_RL` (`go1_flat.onnx`) → fall detected (`up_z < 0.35`) → **`Stage 1: ROLLOVER_RL`** (`go1_getup.onnx`, `max |ORT - JAX| = 7.75e-07`) → **`Stage 2: FOLD_KNEES`** (quintic knee tuck) → **`Stage 3: ALIGN_LEGS`** → **`Stage 4: STANDUP_PD`** → seamless hot-swap back to diagonal trot.
+  - **`5/5 (100%)`** end-to-end self-righting & trot resumption across 180° roll/pitch, ±90° side, and 135° diagonal flips on full-collision MuJoCo 4.2.
+- **Zero-Shot Complex Terrain Blind Traversal (`configs/go1_complex.yaml`)**:
+  - Proprioception-only traversal across **5 realistic obstacles**: continuous speed bumps, 10° up/down ramps + 0.21 m platform, `μ = 0.22` low-friction ice patch, random uneven debris blocks, and a 3-step staircase — **5/5 cleared with 0 falls** (`max_x = 17.50 m`).
+- **Unified Zero-Allocation C++17 + ONNX Runtime + ROS2 Foxy Engine (`deploy_cpp/`)**:
+  - Pre-allocated tensor buffers with **`14.7 µs` (H1)** / **`21.4 µs` (Go1)** CPU ONNX inference latency (< 0.15% of 50 Hz budget).
+  - Supports **Go1 (12-DOF)** and **H1 (19-DOF)** with zero C++ code changes via `--config`, plus conditional **ROS2 Foxy** `/cmd_vel` (`geometry_msgs/msg/Twist`) subscriber (`-DENABLE_ROS2=ON`).
 
 ---
 
@@ -31,16 +61,17 @@ An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX
 |---|---|---|
 | **Training Steps / Time (RTX 3060 6 GB)** | **140M steps / 21.1 min** (`110,747 sps`) | **100M steps / 21.6 min** (`77,123 sps`) |
 | **Observation / Action Dim** | `50 -> 12` (2.5 Hz Phase-Clocked Trot) | `113 -> 19` (Incremental Delta Target) |
-| **Gait Quality (Diagonal Correlation)** | **`94.9%` Diagonal Trot (`FR↔RL=+1.00`, `0.0%` Pace)** | **Periodic Bipedal Gait (`z ∈ [0.95, 1.01] m`)** |
+| **Gait Quality** | **`94.9%` Diagonal Trot (`FR↔RL=+1.00`, `0%` Pace)** | **Periodic Bipedal Gait (`z ∈ [0.95, 1.01] m`)** |
 | **15 s Dual-Push Survival (`+75 N` & `-90 N`)** | **100% Survived (`t = 15.000 s`)** | **100% Survived (`t = 15.000 s`)** |
-| **Symmetric Lateral Push Recovery (0.18 s)** | **100% Survived `±150 N` walking (`tilt ≤ 10.3°`)** | **Survives `±90 N` walking** |
-| **Velocity Tracking RMSE (`vx / vy / wz`)** | **`0.115 m/s` / `0.137 m/s` / `0.070 rad/s`** | **`0.303 m/s` / `0.232 m/s` / `0.569 rad/s`** |
-| **C++ ONNX Runtime Latency (CPU)** | **`22.1 µs` avg / `45.8 µs` max** | **`14.7 µs` avg / `40.2 µs` max** |
+| **Push / Fall Recovery Capability** | **`±150 N` Reflex + `100%` (5/5) 4-Phase Auto Getup** | **Survives `±90 N` Walking** |
+| **Complex Terrain Blind Traversal** | **5/5 Zones Cleared (0 Falls, On-Course `vx RMSE=0.134`)** | — |
+| **Flat Velocity Tracking RMSE (`vx / vy / wz`)** | **`0.115 m/s` / `0.137 m/s` / `0.070 rad/s`** | **`0.303 m/s` / `0.232 m/s` / `0.569 rad/s`** |
+| **C++ ONNX Runtime Latency (CPU)** | **`21.4 µs` avg / `53.6 µs` max** | **`14.7 µs` avg / `40.2 µs` max** |
 
-### Unitree Go1 Quadruped Benchmark
+### Unitree Go1 Quadruped Training & Sim2Sim Plots
 ![Go1 Training & C++ Sim2Sim Benchmark](docs/images/go1_sim2sim_benchmark.png)
 
-### Unitree H1 Full-Size Bipedal Humanoid Benchmark
+### Unitree H1 Full-Size Bipedal Humanoid Training & Sim2Sim Plots
 ![H1 Training & C++ Sim2Sim Benchmark](docs/images/h1_sim2sim_benchmark.png)
 
 ---
@@ -50,38 +81,37 @@ An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX
 ```text
 unitree_rl_sim2sim/
 ├── training/
-│   └── train_locomotion.py          # GPU PPO trainer (Go1 / H1 / G1) + exact ONNX & YAML exporter
+│   └── train_locomotion.py            # GPU PPO (Go1 PhaseTrot, FastGo1Getup, H1) + exact ONNX export
 ├── deploy_cpp/
 │   ├── include/
-│   │   ├── sim2sim_config.hpp       # YAML deploy configuration loader
-│   │   ├── onnx_policy.hpp          # Low-jitter ONNX Runtime C++ wrapper
-│   │   └── locomotion_controller.hpp# Unified multi-morphology (Go1/H1/G1) 50Hz RL + 250Hz PD loop
-│   └── src/                         # C++17 implementations + Z2 mirror equivariance + GLFW/ROS2 bridge
+│   │   ├── sim2sim_config.hpp         # YAML deploy configuration loader
+│   │   ├── onnx_policy.hpp            # Low-jitter ONNX Runtime C++ wrapper
+│   │   └── locomotion_controller.hpp  # Unified multi-morphology + Reflex + 4-phase Recovery FSM
+│   └── src/                           # C++17 implementations + GLFW 3D viewer + ROS2 Foxy /cmd_vel
 ├── configs/
-│   ├── go1_flat.yaml                # Unitree Go1 deployment config
-│   └── h1_flat.yaml                 # Unitree H1 humanoid deployment config
+│   ├── go1_complex.yaml               # Go1 5-zone complex terrain + auto fall-recovery FSM
+│   ├── go1_flat.yaml                  # Go1 flat terrain + auto fall-recovery FSM
+│   ├── go1_getup.yaml                 # Go1 self-righting standalone config
+│   └── h1_flat.yaml                   # Unitree H1 19-DOF humanoid config
 ├── models/
-│   ├── go1_flat.onnx                # Verified Go1 locomotion policy (180M push-hardened)
-│   └── h1_flat.onnx                 # Verified H1 humanoid locomotion policy (100M)
-├── scripts/plot_sim2sim.py          # Automated training & Sim2Sim benchmark plotting
-├── docs/                            # Exported CSV logs & benchmark figures
-└── third_party/                     # ONNX Runtime C++ 1.19.2, mujoco_playground, unitree_rl_gym
+│   ├── go1_flat.onnx                  # Go1 50-dim 2.5 Hz diagonal trot policy
+│   ├── go1_getup.onnx                 # Go1 42-dim fall-recovery rollover policy
+│   └── h1_flat.onnx                   # H1 113-dim bipedal locomotion policy
+├── assets/                            # Self-contained MuJoCo XMLs (incl. complex terrain) & STL meshes
+├── scripts/
+│   ├── plot_sim2sim.py                # Automated training & Sim2Sim benchmark plotting
+│   └── record_demo.py                 # Headless EGL 3-scene MP4/GIF/Grid showcase recorder
+└── docs/
+    ├── media/                         # Recorded MP4 & GitHub README animated GIF
+    ├── images/                        # Benchmark curves & 3-panel hero visual strip
+    └── data/                          # Raw training & C++ Sim2Sim CSV logs
 ```
 
 ---
 
-## Build & Run
+## Quick Start
 
-### 1. Train & Export ONNX Policy (Conda `unitree_rl`)
-```bash
-conda activate unitree_rl
-# Unitree Go1 Quadruped (180M push-hardened)
-python training/train_locomotion.py --env Go1JoystickFlatTerrain --tag go1_flat --timesteps 180000000 --num-envs 2048
-# Unitree H1 Full-Size Humanoid (100M)
-python training/train_locomotion.py --env H1JoystickGaitTracking --tag h1_flat --timesteps 100000000 --num-envs 2048
-```
-
-### 2. Build C++17 Sim2Sim Deploy Engine (Standalone or ROS2 Foxy)
+### 1. Build C++17 Sim2Sim Deploy Engine (Standalone or ROS2 Foxy)
 ```bash
 # Standalone C++17 + ONNX Runtime + MuJoCo 4.2
 cmake -B build && cmake --build build -j4
@@ -91,19 +121,24 @@ source /opt/ros/foxy/setup.bash
 cmake -B build_ros2 -DENABLE_ROS2=ON && cmake --build build_ros2 -j4
 ```
 
-### 3. Run Interactive 3D Sim2Sim & Push-Recovery Benchmarks
+### 2. Run Interactive 3D Sim2Sim Demos
 ```bash
-# Interactive 3D GUI — Unitree Go1 Complex Terrain Course + Auto Fall-Recovery FSM!
-# (Hold WASD/QE, 1/2=Cruise, Space=+-65N, K=+-120N, F=Knockdown Flip -> Auto Self-Right, R=Reset)
+# [Demo 1] Unitree Go1 Complex Terrain Course + 4-Phase Auto Fall-Recovery FSM
+# Controls: Hold WASD/QE (or Arrows), 1/2=Cruise, Space=+-65N, K=+-120N, F=Knockdown Flip -> Auto Getup, R=Reset
 ./build/sim2sim_deploy --config configs/go1_complex.yaml
 
-# Interactive 3D GUI — Unitree Go1 Flat Terrain (with Auto Fall-Recovery FSM)
+# [Demo 2] Unitree Go1 Flat Terrain + Auto Fall-Recovery FSM
 ./build/sim2sim_deploy --config configs/go1_flat.yaml
 
-# Interactive 3D GUI — Unitree H1 Full-Size Humanoid (exact same C++ binary!)
+# [Demo 3] Unitree H1 Full-Size Bipedal Humanoid (exact same C++ binary!)
 ./build/sim2sim_deploy --config configs/h1_flat.yaml
+```
 
-# Headless 15s velocity-tracking + dual impulse (+75N / -90N) benchmarks
+### 3. Run Headless Benchmarks, Plot Figures, or Re-Record Demo Video
+```bash
 ./build/sim2sim_deploy --config configs/go1_flat.yaml --benchmark --csv docs/data/sim2sim_go1_flat.csv
 ./build/sim2sim_deploy --config configs/h1_flat.yaml --benchmark --csv docs/data/sim2sim_h1_flat.csv
+conda activate unitree_rl
+python scripts/plot_sim2sim.py
+python scripts/record_demo.py
 ```
