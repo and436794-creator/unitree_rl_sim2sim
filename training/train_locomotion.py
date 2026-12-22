@@ -51,6 +51,68 @@ from brax.training.agents.ppo import networks as ppo_networks
 from brax.training.agents.ppo import train as ppo
 from mujoco_playground import registry, wrapper
 from mujoco_playground.config import locomotion_params
+from mujoco_playground._src.locomotion.go1 import joystick as go1_joystick
+
+
+class PhaseTrotGo1Env(go1_joystick.Joystick):
+    """Go1 Joystick subclass with a 2.5 Hz Diagonal Trot phase clock (48 -> 50 dim obs).
+
+    Subclasses go1_joystick.Joystick directly (so .unwrapped is self and never bypassed by
+    BraxDomainRandomizationVmapWrapper). Enforces anti-phase diagonal trot (FR+RL vs FL+RR)
+    via purely positive phase-synchronized contact & foot-height rewards.
+    """
+
+    TROT_FREQ_HZ = 2.5
+    SWING_HEIGHT = 0.085
+    STANCE_Z = 0.015
+
+    def _append_clock(self, obs, phi, is_moving):
+        c_val = jp.where(is_moving > 0.5, jp.cos(phi), 1.0)
+        s_val = jp.where(is_moving > 0.5, jp.sin(phi), 0.0)
+        clk = jp.array([c_val, s_val], dtype=jp.float32)
+        return {k: jp.concatenate([v, clk]) for k, v in obs.items()}
+
+    def reset(self, rng):
+        state = super().reset(rng)
+        rng, key = jax.random.split(state.info["rng"])
+        phi0 = jax.random.uniform(key, (), minval=0.0, maxval=2.0 * jp.pi)
+        state.info["rng"] = rng
+        state.info["trot_phi"] = phi0
+        is_moving = (jp.linalg.norm(state.info["command"]) > 0.05).astype(jp.float32)
+        obs = self._append_clock(state.obs, phi0, is_moving)
+        return state.replace(obs=obs)
+
+    def step(self, state, action):
+        phi = state.info["trot_phi"]
+        state = super().step(state, action)
+
+        is_moving = (jp.linalg.norm(state.info["command"]) > 0.05).astype(jp.float32)
+        phi_next = jp.where(
+            is_moving > 0.5,
+            jp.fmod(phi + 2.0 * jp.pi * self.TROT_FREQ_HZ * self.dt, 2.0 * jp.pi),
+            0.0,
+        )
+        state.info["trot_phi"] = phi_next
+
+        # Foot order: [FR, FL, RR, RL] -> diagonal phases [phi, phi+pi, phi+pi, phi]
+        phi_4 = jp.array([phi, phi + jp.pi, phi + jp.pi, phi])
+        s = jp.sin(phi_4)
+        c_f = state.info["last_contact"].astype(jp.float32)
+        fz = state.data.site_xpos[self._feet_site_id, 2]
+
+        # 1. Phase-synchronized diagonal contact reward (purely positive in [0, 1])
+        desired_stance = (s < -0.20).astype(jp.float32)
+        desired_swing = (s > 0.20).astype(jp.float32)
+        phase_contact = jp.mean(desired_stance * c_f + desired_swing * (1.0 - c_f)) / 0.87
+
+        # 2. Smooth swing foot-height trajectory tracking (purely positive in [0, 1])
+        target_z = self.STANCE_Z + self.SWING_HEIGHT * jp.maximum(0.0, s)
+        z_err = jp.sum(jp.square(fz - target_z))
+        phase_height = jp.exp(-z_err / 0.004)
+
+        trot_reward = (1.00 * phase_contact + 0.80 * phase_height) * is_moving * self.dt
+        obs = self._append_clock(state.obs, phi_next, is_moving)
+        return state.replace(obs=obs, reward=state.reward + trot_reward)
 
 
 def export_brax_policy_to_onnx(
@@ -281,6 +343,7 @@ def main():
     parser.add_argument("--impl", default="jax", choices=["jax", "warp"])
     parser.add_argument("--enable-pert", action="store_true", default=True)
     parser.add_argument("--domain-rand", action="store_true", default=True)
+    parser.add_argument("--trot-gait", action="store_true", default=True)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -300,9 +363,16 @@ def main():
     if hasattr(env_cfg, "command_config") and hasattr(env_cfg.command_config, "b"):
         # 提升横向速度采样比例，避免 PPO 出现左右横移对称性破缺
         env_cfg.command_config.b = [0.9, 0.5, 0.5]
-
-    env = registry.load(args.env, config=env_cfg)
-    eval_env = registry.load(args.env, config=env_cfg)
+    if "go1" in args.env.lower() and args.trot_gait:
+        # 温和的垂向起伏抑制 + 相位时钟驱动的标准对角小跑步态（直接继承避免被 DR wrapper 绕过）
+        env_cfg.reward_config.scales.lin_vel_z = -1.0
+        task = "rough_terrain" if "rough" in args.env.lower() else "flat_terrain"
+        env = PhaseTrotGo1Env(task=task, config=env_cfg)
+        eval_env = PhaseTrotGo1Env(task=task, config=env_cfg)
+        print("[Gait Shaping] Enabled PhaseTrotGo1Env (2.5 Hz clock, 50-dim obs, FR+RL <-> FL+RR trot)")
+    else:
+        env = registry.load(args.env, config=env_cfg)
+        eval_env = registry.load(args.env, config=env_cfg)
 
     ppo_params = locomotion_params.brax_ppo_config(args.env, args.impl)
     ppo_params.num_timesteps = args.timesteps

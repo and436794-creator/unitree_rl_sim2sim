@@ -211,7 +211,7 @@ void LocomotionController::buildObservation(
             obs_buf_[static_cast<size_t>(idx++)] = static_cast<float>(std::sin(p1));
         }
     } else {
-        // Go1 观测顺序 (48维): [linvel(3), gyro(3), gravity(3), q-q0(12), qd(12), last_act(12), cmd(3)]
+        // Go1 观测顺序 (48维或50维相位小跑): [linvel(3), gyro(3), gravity(3), q-q0(12), qd(12), last_act(12), cmd(3), optional cos/sin(phi)(2)]
         push3(linvel);
         push3(gyro);
         push3(gravity);
@@ -225,6 +225,11 @@ void LocomotionController::buildObservation(
             obs_buf_[static_cast<size_t>(idx++)] = last_action_[static_cast<size_t>(i)];
         }
         push3(cmd_vel);
+        if (idx + 2 <= cfg_.num_obs) {
+            const bool moving = (cmd_vel.norm() > 0.05);
+            obs_buf_[static_cast<size_t>(idx++)] = moving ? static_cast<float>(std::cos(gait_phase_)) : 1.0f;
+            obs_buf_[static_cast<size_t>(idx++)] = moving ? static_cast<float>(std::sin(gait_phase_)) : 0.0f;
+        }
     }
 }
 
@@ -237,9 +242,7 @@ void LocomotionController::step(
     if (step_counter_ % cfg_.control_decimation == 0) {
         buildObservation(m, d, cmd_vel, telem);
 
-        // 形态学 Z2 矢状面对称（Sagittal Mirror Equivariance）：
-        // Go1 机身严格左右对称，对 vy < 0 指令在矢状面镜像空间执行推理并逆映射回原关节空间，
-        // 零额外开销彻底消除 PPO 在稀疏横向采样下产生的左右不对称问题（保证 A/D 横移完全对称）
+        // 形态学 Z2 矢状面对称（仅对旧版 48 维无时钟策略启用；50 维相位小跑策略已原生左右对称且保持时钟连续）
         const bool use_go1_mirror = (cfg_.robot_type == "go1" && cfg_.num_obs == 48 &&
                                      cfg_.num_actions == 12 && cmd_vel.y() < -0.02);
         auto mirrorGo1Joint12 = [](float* v) {
@@ -259,6 +262,10 @@ void LocomotionController::step(
             mirrorGo1Joint12(obs_buf_.data() + 33);  // last_action
             obs_buf_[46] = -obs_buf_[46]; // cmd vy
             obs_buf_[47] = -obs_buf_[47]; // cmd wz
+            if (cfg_.num_obs == 50) {
+                obs_buf_[48] = -obs_buf_[48]; // cos(phi + pi) = -cos(phi)
+                obs_buf_[49] = -obs_buf_[49]; // sin(phi + pi) = -sin(phi)
+            }
         }
 
         last_infer_us_ = policy_.infer(obs_buf_, action_buf_);
@@ -282,8 +289,17 @@ void LocomotionController::step(
                     cfg_.default_angles[static_cast<size_t>(i)] + static_cast<double>(a) * cfg_.action_scale;
             }
         }
-        gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * gait_freq_ * cfg_.ctrl_dt,
-                                2.0 * 3.14159265358979323846);
+        if (cfg_.robot_type == "go1") {
+            if (cmd_vel.norm() > 0.05) {
+                gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * 2.5 * cfg_.ctrl_dt,
+                                        2.0 * 3.14159265358979323846);
+            } else {
+                gait_phase_ = 0.0;
+            }
+        } else {
+            gait_phase_ = std::fmod(gait_phase_ + 2.0 * 3.14159265358979323846 * gait_freq_ * cfg_.ctrl_dt,
+                                    2.0 * 3.14159265358979323846);
+        }
     } else {
         // 非推理子步也更新遥测以保证 250/500 Hz 监控准确
         telem.cmd_vel = cmd_vel;

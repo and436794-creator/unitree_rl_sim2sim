@@ -8,7 +8,7 @@ An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX
 
 - **Multi-Morphology GPU PPO Training on Consumer Hardware** (`training/train_locomotion.py`):
   - Runs **2,048 parallel MuJoCo MJX environments** on a consumer **RTX 3060 Laptop (6 GB VRAM)** at `77k–115k` env steps/s (`~1.3 GB` VRAM).
-  - **Unitree Go1 (Quadruped, 12-DOF)**: Asymmetric Actor-Critic PPO (48-dim proprioceptive actor `[512, 256, 128]` SiLU MLP + 122-dim privileged critic), domain randomization, and push-hardened random lateral velocity kicks (`[0.3, 2.2] m/s`, 180M steps in 26 min).
+  - **Unitree Go1 (Quadruped, 12-DOF)**: Phase-clocked Asymmetric Actor-Critic PPO (`PhaseTrotGo1Env`, 2.5 Hz gait clock, 50-dim actor `[512, 256, 128]` SiLU MLP + 125-dim privileged critic), domain randomization, push-hardened random lateral velocity kicks (`[0.3, 2.2] m/s`), achieving **94.9% pure diagonal trot (`FR↔RL = +1.00`, `FL↔RR = +0.99`, `0.0%` pacing)** in 140M steps (21 min).
   - **Unitree H1 (Full-Size Humanoid, 19-DOF)**: Proprioceptive gait-conditioned PPO (113-dim observation with 6-channel foot-floor contact sensors, gait phase clock, incremental delta-position control, 100M steps in 21.6 min).
 - **Bit-Exact Standalone ONNX Export & Realistic Sim2Sim Physics**:
   - Compiles Flax/Brax weights + observation running normalization `(obs - mean) / std` + `tanh` head into a standalone ONNX graph, numerically verified against JAX deterministic inference (**`7.15e-07`** on Go1, **`6.22e-05`** on H1).
@@ -27,13 +27,13 @@ An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX
 
 | Metric | Unitree Go1 (Quadruped, 12-DOF) | Unitree H1 (Humanoid, 19-DOF) |
 |---|---|---|
-| **Training Steps / Time (RTX 3060 6 GB)** | **180M steps / 26.0 min** (`115,620 sps`) | **100M steps / 21.6 min** (`77,123 sps`) |
-| **Observation / Action Dim** | `48 -> 12` (Absolute PD Target) | `113 -> 19` (Incremental Delta Target) |
-| **ONNX vs. JAX Max Diff** | **`7.15e-07`** | **`6.22e-05`** |
+| **Training Steps / Time (RTX 3060 6 GB)** | **140M steps / 21.1 min** (`110,747 sps`) | **100M steps / 21.6 min** (`77,123 sps`) |
+| **Observation / Action Dim** | `50 -> 12` (2.5 Hz Phase-Clocked Trot) | `113 -> 19` (Incremental Delta Target) |
+| **Gait Quality (Diagonal Correlation)** | **`94.9%` Diagonal Trot (`FR↔RL=+1.00`, `0.0%` Pace)** | **Periodic Bipedal Gait (`z ∈ [0.95, 1.01] m`)** |
 | **15 s Dual-Push Survival (`+75 N` & `-90 N`)** | **100% Survived (`t = 15.000 s`)** | **100% Survived (`t = 15.000 s`)** |
-| **Symmetric Lateral Push Limit (0.18 s)** | **Up to `±180 N`** (`peak |vy| ≈ 2.2 m/s`, `tilt < 12°`) | **Survives `±90 N` walking** (`z ∈ [0.95, 1.01] m`) |
-| **Velocity Tracking RMSE (`vx / vy / wz`)** | **`0.128 m/s` / `0.114 m/s` / `0.072 rad/s`** | **`0.303 m/s` / `0.232 m/s` / `0.569 rad/s`** |
-| **C++ ONNX Runtime Latency (CPU)** | **`21.5 µs` avg / `53.8 µs` max** | **`14.7 µs` avg / `40.2 µs` max** |
+| **Symmetric Lateral Push Recovery (0.18 s)** | **100% Survived `±150 N` walking (`tilt ≤ 10.3°`)** | **Survives `±90 N` walking** |
+| **Velocity Tracking RMSE (`vx / vy / wz`)** | **`0.115 m/s` / `0.137 m/s` / `0.070 rad/s`** | **`0.303 m/s` / `0.232 m/s` / `0.569 rad/s`** |
+| **C++ ONNX Runtime Latency (CPU)** | **`22.1 µs` avg / `45.8 µs` max** | **`14.7 µs` avg / `40.2 µs` max** |
 
 ### Unitree Go1 Quadruped Benchmark
 ![Go1 Training & C++ Sim2Sim Benchmark](docs/images/go1_sim2sim_benchmark.png)
