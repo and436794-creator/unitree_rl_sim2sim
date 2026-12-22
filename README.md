@@ -15,9 +15,11 @@ An end-to-end GPU reinforcement learning locomotion pipeline (**JAX + MuJoCo MJX
   - Automatically packages standalone MuJoCo XML + meshes + YAML deploy configs (`configs/<tag>.yaml`) with full-body anti-clipping floor collisions, realistic friction, 15-iteration contact solver, and crisp tiled lab lighting/shadows.
 - **Unified C++17 ONNX Runtime + MuJoCo 4.2 + ROS2 Foxy Engine** (`deploy_cpp/`):
   - YAML-driven multi-morphology runtime (50 Hz ONNX inference + 250 Hz physics & PD loop): switches between **Go1 (48 obs / 12 act)**, **H1 (113 obs / 19 act)**, and **G1 (103 obs / 29 act)** via `--config`.
-  - **Morphological $\mathbb{Z}_2$ Sagittal Mirror Equivariance** on Go1: eliminates PPO lateral symmetry-breaking under sparse command sampling with zero extra inference overhead (`A/D` left/right strafing strictly symmetric).
-  - Real-time CPU ONNX inference latency: **`21.5 µs` avg (Go1)** / **`14.7 µs` avg (H1)** (< 0.15% of 50 Hz budget).
-  - Interactive 3D GLFW viewer (60 Hz direct-polled `WASD/QE`/Arrows teleop + `Space` `±65 N` / `K` `±120 N` lateral impulse with 3D red force arrow) + optional **ROS2 Foxy** `/cmd_vel` (`geometry_msgs/msg/Twist`) subscriber (`-DENABLE_ROS2=ON`).
+  - **Zero-Shot Complex Terrain Course (`configs/go1_complex.yaml`)**: Blind proprioceptive traversal across 5 realistic obstacles (continuous speed bumps, 10° up/down ramps + 0.21 m platform, `μ = 0.22` low-friction ice patch, uneven debris blocks, 3-step staircase) — **5/5 cleared with 0 falls** (and survives 15 s `+75 N / -90 N` push benchmark on-course with `vx RMSE = 0.134 m/s`).
+  - **4-Phase Hierarchical Multi-Policy Fall-Recovery FSM (`LOCOMOTION_RL ↔ ROLLOVER_RL → FOLD_KNEES → ALIGN_LEGS → STANDUP_PD`)**: Automatically detects falls (`up_z < 0.35`), hot-swaps to `models/go1_getup.onnx` (42-dim RL self-righting, `max |ORT - JAX| = 7.75e-07`), performs collision-free quintic leg tuck + stand-up, and seamlessly resumes diagonal trot (**5/5 = 100% recovery** from 180° upside-down/side/diagonal flips).
+  - **IMU-Triggered Push-Recovery Reflex Stepping**: Automatically wakes up the 2.5 Hz trot clock when disturbed while standing, surviving **`±150 N` lateral pushes (`tilt ≤ 9.6°`)** both standing and walking.
+  - Real-time CPU ONNX inference latency: **`21.4 µs` avg (Go1)** / **`14.7 µs` avg (H1)** (< 0.15% of 50 Hz budget).
+  - Interactive 3D GLFW viewer (60 Hz direct-polled `WASD/QE`/Arrows teleop + `Space` `±65 N` / `K` `±120 N` / `F` `240 N + 45 Nm` knockdown flip with 3D red force arrow & live FSM HUD) + optional **ROS2 Foxy** `/cmd_vel` (`geometry_msgs/msg/Twist`) subscriber (`-DENABLE_ROS2=ON`).
 
 ---
 
@@ -91,7 +93,11 @@ cmake -B build_ros2 -DENABLE_ROS2=ON && cmake --build build_ros2 -j4
 
 ### 3. Run Interactive 3D Sim2Sim & Push-Recovery Benchmarks
 ```bash
-# Interactive 3D GUI — Unitree Go1 Quadruped (Hold WASD/QE, Space=+-65N, K=+-120N, R=Reset)
+# Interactive 3D GUI — Unitree Go1 Complex Terrain Course + Auto Fall-Recovery FSM!
+# (Hold WASD/QE, 1/2=Cruise, Space=+-65N, K=+-120N, F=Knockdown Flip -> Auto Self-Right, R=Reset)
+./build/sim2sim_deploy --config configs/go1_complex.yaml
+
+# Interactive 3D GUI — Unitree Go1 Flat Terrain (with Auto Fall-Recovery FSM)
 ./build/sim2sim_deploy --config configs/go1_flat.yaml
 
 # Interactive 3D GUI — Unitree H1 Full-Size Humanoid (exact same C++ binary!)
