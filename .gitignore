@@ -1,0 +1,17 @@
+# Build & IDE
+build/
+build_ros2/
+.vscode/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Third-party downloaded SDKs & large upstream repos
+third_party/
+
+# Training logs & checkpoints (keep exported lightweight .onnx models in models/)
+logs/
+checkpoints/
+wandb/
+*.pt
+*.pkl
